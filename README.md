@@ -25,12 +25,25 @@ In a second terminal:
 
 ```bash
 cd bridge
-npm install
-npm start
+cargo run --release
 ```
 
 Keep the bridge running, connect the reader, insert a Thai national ID card,
 then press **อ่านข้อมูลบัตร** on the webpage.
+
+The bridge is written in Rust and builds as a standalone executable:
+
+```bash
+cd bridge
+cargo build --release
+./target/release/thai-id-bridge
+```
+
+On Windows the executable is `target\release\thai-id-bridge.exe`.
+
+By default, requests are accepted only from the deployed Thai ID Reader site
+and local development on port 3000. Additional trusted origins can be supplied
+as a comma-separated `THAI_ID_ALLOWED_ORIGINS` environment variable.
 
 ## How it works
 
@@ -46,8 +59,9 @@ then press **อ่านข้อมูลบัตร** on the webpage.
 - If the reader is missing, install its driver and reconnect it.
 - If the card is missing, insert it chip-first and wait for the reader light.
 - Close other smart-card software that may have exclusive access to the reader.
-- Node's `pcsclite` package uses native PC/SC bindings; development headers may
-  be required on Linux.
+- Rust and Cargo are required to build from source.
+- On Debian/Ubuntu, install `pkg-config` and `libpcsclite-dev`; ensure `pcscd`
+  is running.
 
 Do not treat card data as proof that the cardholder is physically present or
 that the card is genuine. Add identity verification and appropriate consent
