@@ -1,0 +1,54 @@
+# Thai ID Reader
+
+A privacy-first webpage for reading Thai national ID cards with PC/SC smart-card
+readers such as the ACR40U. Card data is read by a small local bridge and shown
+in the browser; it is not uploaded or stored by the app.
+
+## 1. Start the webpage
+
+Requires Node.js 22.13 or newer.
+
+```bash
+npm install
+npm run dev
+```
+
+Open <http://localhost:3000>.
+
+## 2. Start the local reader bridge
+
+Install the operating-system driver for your reader first. Windows includes its
+PC/SC service. On macOS, a compatible CCID reader normally works through the
+built-in SmartCardServices framework. Linux requires pcscd and libpcsclite.
+
+In a second terminal:
+
+```bash
+cd bridge
+npm install
+npm start
+```
+
+Keep the bridge running, connect the reader, insert a Thai national ID card,
+then press **อ่านข้อมูลบัตร** on the webpage.
+
+## How it works
+
+- The webpage checks `http://127.0.0.1:38500` for a local reader.
+- The bridge talks to the reader using PC/SC and standard Thai ID APDU commands.
+- It returns citizen ID, Thai/English name, birth date, gender, issuer, card
+  issue/expiry dates, and address.
+- Nothing is written to disk or sent to the hosted site.
+
+## Troubleshooting
+
+- If the page says the local service is unavailable, start the bridge.
+- If the reader is missing, install its driver and reconnect it.
+- If the card is missing, insert it chip-first and wait for the reader light.
+- Close other smart-card software that may have exclusive access to the reader.
+- Node's `pcsclite` package uses native PC/SC bindings; development headers may
+  be required on Linux.
+
+Do not treat card data as proof that the cardholder is physically present or
+that the card is genuine. Add identity verification and appropriate consent
+controls before using this in a production workflow.

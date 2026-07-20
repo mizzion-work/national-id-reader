@@ -1,0 +1,16 @@
+{
+  "name": "thai-id-local-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "iconv-lite": "^0.6.3",
+    "pcsclite": "^1.0.0"
+  },
+  "allowScripts": {
+    "pcsclite@1.0.1": true
+  }
+}
