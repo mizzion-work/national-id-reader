@@ -1,7 +1,14 @@
-use std::{env, net::SocketAddr};
+use std::{
+    env,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
+    extract::State,
     http::{
         HeaderValue, Method, StatusCode,
         header::{CACHE_CONTROL, CONTENT_TYPE},
@@ -45,18 +52,40 @@ impl ReadCommand {
     }
 }
 
+#[derive(Clone)]
+struct AppState {
+    pcsc_lock: Arc<Mutex<()>>,
+}
+
 #[derive(Debug)]
-struct BridgeError(String);
+struct BridgeError {
+    message: String,
+    pcsc_error: Option<pcsc::Error>,
+}
 
 impl BridgeError {
     fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
+        Self {
+            message: message.into(),
+            pcsc_error: None,
+        }
+    }
+
+    fn pcsc(label: impl AsRef<str>, error: pcsc::Error) -> Self {
+        Self {
+            message: format!("{}: {error}", label.as_ref()),
+            pcsc_error: Some(error),
+        }
+    }
+
+    fn is_not_transacted(&self) -> bool {
+        self.pcsc_error == Some(pcsc::Error::NotTransacted)
     }
 }
 
 impl std::fmt::Display for BridgeError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.message)
     }
 }
 
@@ -64,7 +93,7 @@ impl std::error::Error for BridgeError {}
 
 impl From<pcsc::Error> for BridgeError {
     fn from(error: pcsc::Error) -> Self {
-        Self(error.to_string())
+        Self::pcsc("PC/SC operation failed", error)
     }
 }
 
@@ -123,10 +152,15 @@ async fn main() {
         .unwrap_or(DEFAULT_PORT);
     let address = SocketAddr::from(([127, 0, 0, 1], port));
 
+    let state = AppState {
+        pcsc_lock: Arc::new(Mutex::new(())),
+    };
+
     let app = Router::new()
         .route("/health", get(status_handler))
         .route("/status", get(status_handler))
         .route("/read", post(read_handler))
+        .with_state(state)
         .layer(cors_layer());
 
     let listener = match tokio::net::TcpListener::bind(address).await {
@@ -180,8 +214,15 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-async fn status_handler() -> Response {
-    let result = task::spawn_blocking(reader_status).await;
+async fn status_handler(State(state): State<AppState>) -> Response {
+    let result = task::spawn_blocking(move || {
+        let _guard = state
+            .pcsc_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reader_status()
+    })
+    .await;
     let status = match result {
         Ok(status) => status,
         Err(error) => {
@@ -198,8 +239,16 @@ async fn status_handler() -> Response {
     no_store(Json(status)).into_response()
 }
 
-async fn read_handler() -> Response {
-    match task::spawn_blocking(read_thai_id_card).await {
+async fn read_handler(State(state): State<AppState>) -> Response {
+    match task::spawn_blocking(move || {
+        let _guard = state
+            .pcsc_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        read_thai_id_card()
+    })
+    .await
+    {
         Ok(Ok(card)) => no_store(Json(card)).into_response(),
         Ok(Err(error)) => {
             eprintln!("Read failed: {error}");
@@ -280,6 +329,17 @@ fn reader_status() -> ReaderStatus {
 }
 
 fn read_thai_id_card() -> Result<CardData, BridgeError> {
+    match read_thai_id_card_once() {
+        Err(error) if error.is_not_transacted() => {
+            eprintln!("{error}; reconnecting and retrying the complete card read once");
+            thread::sleep(Duration::from_millis(150));
+            read_thai_id_card_once()
+        }
+        result => result,
+    }
+}
+
+fn read_thai_id_card_once() -> Result<CardData, BridgeError> {
     let context = Context::establish(Scope::User)
         .map_err(|error| BridgeError::new(format!("PC/SC unavailable: {error}")))?;
     let readers = context
@@ -298,12 +358,26 @@ fn read_thai_id_card() -> Result<CardData, BridgeError> {
         }
     }
 
-    let card = selected.ok_or_else(|| BridgeError::new("No card found in the reader"))?;
-    select_thai_id(&card)?;
+    let mut card = selected.ok_or_else(|| BridgeError::new("No card found in the reader"))?;
+    let status = card
+        .status2_owned()
+        .map_err(|error| BridgeError::pcsc("Unable to read card status", error))?;
+    let atr = status.atr().to_vec();
+    let response_p2 = response_p2_from_atr(&atr);
+
+    println!(
+        "Reading card using ATR {} and GET RESPONSE P2={response_p2:02X}",
+        hex_bytes(&atr)
+    );
+
+    let transaction = card
+        .transaction()
+        .map_err(|error| BridgeError::pcsc("Unable to begin card transaction", error))?;
+    select_thai_id(&transaction, response_p2)?;
 
     let mut raw = RawCardData::default();
     for (field, command) in CARD_COMMANDS {
-        let value = decode_tis620(&read_binary(&card, command, field)?);
+        let value = decode_tis620(&read_binary(&transaction, command, field, response_p2)?);
         match field {
             "citizenId" => raw.citizen_id = value,
             "fullNameTh" => raw.full_name_th = value,
@@ -326,7 +400,7 @@ fn read_thai_id_card() -> Result<CardData, BridgeError> {
         _ => raw.gender,
     };
 
-    Ok(CardData {
+    let card_data = CardData {
         citizen_id: raw.citizen_id,
         title_th,
         first_name_th,
@@ -341,17 +415,21 @@ fn read_thai_id_card() -> Result<CardData, BridgeError> {
         expiry_date: iso_card_date(&raw.expiry_date),
         address: raw.address,
         read_at: Utc::now().to_rfc3339(),
-    })
+    };
+
+    // Transaction::drop ends the transaction with LeaveCard and deliberately
+    // ignores cleanup-only driver errors after the complete payload is read.
+    drop(transaction);
+    Ok(card_data)
 }
 
-fn select_thai_id(card: &pcsc::Card) -> Result<(), BridgeError> {
-    let response = transmit(card, THAI_ID_AID)?;
+fn select_thai_id(card: &pcsc::Card, response_p2: u8) -> Result<(), BridgeError> {
+    let response = transmit(card, THAI_ID_AID, "Select Thai ID application")?;
     let (payload, sw1, sw2) = response_parts(&response, "Select Thai ID application")?;
 
     if sw1 == 0x61 {
         let expected = if sw2 == 0 { 0xff } else { sw2 };
-        let follow_up = transmit(card, &[0x00, 0xc0, 0x00, 0x00, expected])?;
-        assert_success(&follow_up, "Select Thai ID application")?;
+        get_response(card, response_p2, expected, "Select Thai ID application")?;
         return Ok(());
     }
 
@@ -367,6 +445,7 @@ fn read_binary(
     card: &pcsc::Card,
     command: ReadCommand,
     label: &str,
+    response_p2: u8,
 ) -> Result<Vec<u8>, BridgeError> {
     let response = transmit(
         card,
@@ -379,6 +458,7 @@ fn read_binary(
             0x00,
             command.length,
         ],
+        label,
     )?;
     let (payload, sw1, sw2) = response_parts(&response, label)?;
 
@@ -388,8 +468,7 @@ fn read_binary(
         } else {
             command.length
         };
-        let follow_up = transmit(card, &[0x00, 0xc0, 0x00, 0x00, expected])?;
-        return assert_success(&follow_up, label);
+        return get_response(card, response_p2, expected, label);
     }
 
     if sw1 != 0x90 || sw2 != 0x00 {
@@ -399,10 +478,62 @@ fn read_binary(
     Ok(payload.to_vec())
 }
 
-fn transmit(card: &pcsc::Card, command: &[u8]) -> Result<Vec<u8>, BridgeError> {
+fn get_response(
+    card: &pcsc::Card,
+    response_p2: u8,
+    expected: u8,
+    label: &str,
+) -> Result<Vec<u8>, BridgeError> {
+    let primary = [0x00, 0xc0, 0x00, response_p2, expected];
+    match transmit(card, &primary, &format!("{label} GET RESPONSE")) {
+        Ok(response) => match assert_success(&response, label) {
+            Ok(payload) => Ok(payload),
+            Err(primary_error) => {
+                let alternate = [0x00, 0xc0, 0x00, response_p2 ^ 0x01, expected];
+                eprintln!(
+                    "{primary_error}; retrying GET RESPONSE with P2={:02X}",
+                    alternate[3]
+                );
+                let response =
+                    transmit(card, &alternate, &format!("{label} alternate GET RESPONSE"))?;
+                assert_success(&response, label)
+            }
+        },
+        Err(primary_error) if primary_error.is_not_transacted() => {
+            let alternate = [0x00, 0xc0, 0x00, response_p2 ^ 0x01, expected];
+            eprintln!(
+                "{primary_error}; retrying GET RESPONSE with P2={:02X}",
+                alternate[3]
+            );
+            let response = transmit(card, &alternate, &format!("{label} alternate GET RESPONSE"))?;
+            assert_success(&response, label)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn transmit(card: &pcsc::Card, command: &[u8], label: &str) -> Result<Vec<u8>, BridgeError> {
     let mut response = [0u8; pcsc::MAX_BUFFER_SIZE];
-    let received = card.transmit(command, &mut response)?;
+    let received = card
+        .transmit(command, &mut response)
+        .map_err(|error| BridgeError::pcsc(format!("{label} [{}]", hex_bytes(command)), error))?;
     Ok(received.to_vec())
+}
+
+fn response_p2_from_atr(atr: &[u8]) -> u8 {
+    if atr.starts_with(&[0x3b, 0x67]) {
+        0x01
+    } else {
+        0x00
+    }
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn response_parts<'a>(response: &'a [u8], label: &str) -> Result<(&'a [u8], u8, u8), BridgeError> {
@@ -515,5 +646,11 @@ mod tests {
             assert_success(&[0x31, 0x32, 0x33, 0x90, 0x00], "test").unwrap(),
             b"123"
         );
+    }
+
+    #[test]
+    fn chooses_get_response_variant_from_atr() {
+        assert_eq!(response_p2_from_atr(&[0x3b, 0x67, 0x00]), 0x01);
+        assert_eq!(response_p2_from_atr(&[0x3b, 0x68, 0x00]), 0x00);
     }
 }

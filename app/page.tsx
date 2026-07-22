@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 type ReaderStatus = {
   service: "online";
@@ -74,8 +74,10 @@ export default function Home() {
   const [status, setStatus] = useState<ReaderStatus | null>(null);
   const [card, setCard] = useState<CardData | null>(null);
   const [message, setMessage] = useState("กำลังตรวจสอบบริการอ่านบัตร…");
+  const readingRef = useRef(false);
 
   async function checkStatus(silent = false) {
+    if (readingRef.current) return;
     try {
       const response = await fetch(`${BRIDGE_URL}/status`, { cache: "no-store" });
       if (!response.ok) throw new Error("Bridge unavailable");
@@ -87,7 +89,7 @@ export default function Home() {
       } else if (!next.cardPresent) {
         setView(card ? "ready" : "waiting");
         setMessage("เชื่อมต่อเครื่องอ่านแล้ว — กรุณาเสียบบัตรประชาชน");
-      } else if (!card && view !== "reading") {
+      } else if (!card && view !== "reading" && view !== "error") {
         setView("waiting");
         setMessage("พบบัตรแล้ว กด “อ่านข้อมูลบัตร”");
       }
@@ -109,6 +111,7 @@ export default function Home() {
   }, [card, view]);
 
   async function readCard() {
+    readingRef.current = true;
     setView("reading");
     setMessage("กำลังอ่านข้อมูล กรุณาอย่าดึงบัตรออก…");
     try {
@@ -121,6 +124,8 @@ export default function Home() {
     } catch (error) {
       setView("error");
       setMessage(error instanceof Error ? error.message : "ไม่สามารถอ่านบัตรได้");
+    } finally {
+      readingRef.current = false;
     }
   }
 
