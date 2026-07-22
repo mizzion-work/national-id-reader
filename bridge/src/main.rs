@@ -317,7 +317,7 @@ fn reader_status() -> ReaderStatus {
     };
 
     let card_present = context
-        .connect(reader.as_c_str(), ShareMode::Shared, Protocols::ANY)
+        .connect(reader.as_c_str(), ShareMode::Shared, Protocols::T0)
         .is_ok();
 
     ReaderStatus {
@@ -351,14 +351,27 @@ fn read_thai_id_card_once() -> Result<CardData, BridgeError> {
     }
 
     let mut selected = None;
+    let mut connection_error = None;
     for reader in &readers {
-        if let Ok(card) = context.connect(reader.as_c_str(), ShareMode::Shared, Protocols::ANY) {
-            selected = Some(card);
-            break;
+        match context.connect(reader.as_c_str(), ShareMode::Exclusive, Protocols::T0) {
+            Ok(card) => {
+                selected = Some(card);
+                break;
+            }
+            Err(pcsc::Error::NoSmartcard) => {}
+            Err(error) => connection_error = Some(error),
         }
     }
 
-    let mut card = selected.ok_or_else(|| BridgeError::new("No card found in the reader"))?;
+    let card = match selected {
+        Some(card) => card,
+        None => {
+            return Err(match connection_error {
+                Some(error) => BridgeError::pcsc("Unable to connect to card using T=0", error),
+                None => BridgeError::new("No card found in the reader"),
+            });
+        }
+    };
     let status = card
         .status2_owned()
         .map_err(|error| BridgeError::pcsc("Unable to read card status", error))?;
@@ -370,14 +383,14 @@ fn read_thai_id_card_once() -> Result<CardData, BridgeError> {
         hex_bytes(&atr)
     );
 
-    let transaction = card
-        .transaction()
-        .map_err(|error| BridgeError::pcsc("Unable to begin card transaction", error))?;
-    select_thai_id(&transaction, response_p2)?;
+    // The ACR40U may incorrectly negotiate this T=0 Thai ID card as T=1 when
+    // Protocols::ANY is used. An exclusive T=0 connection provides uninterrupted
+    // access for the complete APDU sequence without a separate transaction.
+    select_thai_id(&card, response_p2)?;
 
     let mut raw = RawCardData::default();
     for (field, command) in CARD_COMMANDS {
-        let value = decode_tis620(&read_binary(&transaction, command, field, response_p2)?);
+        let value = decode_tis620(&read_binary(&card, command, field, response_p2)?);
         match field {
             "citizenId" => raw.citizen_id = value,
             "fullNameTh" => raw.full_name_th = value,
@@ -417,9 +430,6 @@ fn read_thai_id_card_once() -> Result<CardData, BridgeError> {
         read_at: Utc::now().to_rfc3339(),
     };
 
-    // Transaction::drop ends the transaction with LeaveCard and deliberately
-    // ignores cleanup-only driver errors after the complete payload is read.
-    drop(transaction);
     Ok(card_data)
 }
 
