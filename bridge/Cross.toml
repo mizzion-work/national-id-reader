@@ -1,0 +1,7 @@
+# Cross-compile config. The pcsc crate links a native smartcard lib per target:
+#   Linux   -> libpcsclite (must be present in the build container)
+#   Windows -> winscard (ships with the mingw-w64 sysroot; no pre-build needed)
+[target.x86_64-unknown-linux-gnu]
+pre-build = [
+    "apt-get update && apt-get install --assume-yes --no-install-recommends libpcsclite-dev",
+]

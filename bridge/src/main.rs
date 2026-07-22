@@ -227,13 +227,27 @@ fn cors_layer() -> CorsLayer {
 
     CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(move |origin, _| {
-            origin
-                .to_str()
-                .is_ok_and(|value| allowed_origins.iter().any(|allowed| allowed == value))
+            origin.to_str().is_ok_and(|value| {
+                is_mizzion_origin(value) || allowed_origins.iter().any(|allowed| allowed == value)
+            })
         }))
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
         .allow_headers([CONTENT_TYPE])
         .allow_private_network(true)
+}
+
+/// Allow any mizzion.work app without per-origin whitelisting: the origin's
+/// host must be `mizzion.work` or a `*.mizzion.work` subdomain. Port is
+/// ignored; both http and https are accepted (the host suffix is the gate).
+fn is_mizzion_origin(origin: &str) -> bool {
+    let Some(rest) = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let host = rest.split(['/', ':']).next().unwrap_or("");
+    host == "mizzion.work" || host.ends_with(".mizzion.work")
 }
 
 async fn shutdown_signal() {
@@ -1072,6 +1086,23 @@ fn friendly_emv_error(error: &BridgeError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mizzion_origin_matches_apex_and_subdomains_only() {
+        // Allowed: apex + any subdomain, any scheme, with or without port.
+        assert!(is_mizzion_origin("https://mizzion.work"));
+        assert!(is_mizzion_origin("https://hope.mizzion.work"));
+        assert!(is_mizzion_origin("https://cards.mizzion.work"));
+        assert!(is_mizzion_origin("https://a.b.mizzion.work"));
+        assert!(is_mizzion_origin("http://hope.mizzion.work:8080"));
+        // Rejected: look-alikes that must not bypass the host-suffix gate.
+        assert!(!is_mizzion_origin("https://mizzion.work.evil.com"));
+        assert!(!is_mizzion_origin("https://evilmizzion.work"));
+        assert!(!is_mizzion_origin("https://notmizzion.work"));
+        assert!(!is_mizzion_origin("https://mizzion.work@evil.com"));
+        assert!(!is_mizzion_origin("ftp://hope.mizzion.work"));
+        assert!(!is_mizzion_origin("mizzion.work"));
+    }
 
     #[test]
     fn decodes_tis620_thai_text_and_separators() {
