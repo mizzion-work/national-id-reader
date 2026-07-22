@@ -33,6 +33,7 @@ test("server-renders the Thai ID reader", async () => {
   assert.match(html, /THAI ID READER/);
   assert.match(html, /ข้อมูลไม่ออกจากเครื่อง/);
   assert.match(html, /อ่านข้อมูลบัตร/);
+  assert.match(html, /บัตรเครดิต\/เดบิต EMV/);
   assert.match(html, /http:\/\/localhost\/og\.png/);
   assert.doesNotMatch(html, /codex-preview|react-loading-skeleton|Your site is taking shape/);
 });

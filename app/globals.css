@@ -143,6 +143,28 @@ h1 em {
   line-height: 1.75;
 }
 
+.mode-switch {
+  max-width: 690px;
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  margin: 0 0 22px;
+  border: 1px solid var(--ink);
+  background: rgba(255,255,255,.35);
+}
+.mode-switch button {
+  min-height: 48px;
+  border: 0;
+  padding: 10px 14px;
+  background: transparent;
+  color: #49645b;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 800;
+}
+.mode-switch button + button { border-left: 1px solid var(--ink); }
+.mode-switch button.active { background: var(--ink); color: white; }
+.mode-switch button:focus-visible { outline: 3px solid #2b7be4; outline-offset: 3px; z-index: 1; }
+
 .status-panel {
   max-width: 690px;
   min-height: 96px;
@@ -252,6 +274,19 @@ h1 em {
 }
 .setup-hint b { color: var(--ink); white-space: nowrap; }
 
+.safety-hint {
+  max-width: 690px;
+  display: flex;
+  gap: 12px;
+  margin-top: 22px;
+  padding: 13px 16px;
+  border-left: 3px solid #46a172;
+  background: rgba(255,255,255,.48);
+  color: #486158;
+  font-size: 13px;
+}
+.safety-hint b { color: var(--forest); white-space: nowrap; font-family: var(--font-geist-mono), monospace; font-size: 11px; letter-spacing: .08em; }
+
 .reader-visual {
   min-height: 650px;
   padding: 46px clamp(30px, 5vw, 72px);
@@ -320,6 +355,8 @@ h1 em {
   transition: transform .5s ease;
 }
 .id-card.inserted { transform: translateY(5px); }
+.id-card.payment-card { background: linear-gradient(135deg, #263e75, #142346); color: white; }
+.id-card.payment-card .fake-lines i { background: rgba(255,255,255,.35); }
 .id-card span { position: absolute; left: 20px; bottom: 16px; font-size: 10px; font-weight: 800; }
 .fake-chip { width: 53px; height: 40px; padding: 7px; display: flex; gap: 4px; background: #c9bb72; border-radius: 5px; }
 .fake-chip i { flex: 1; border-left: 1px solid rgba(70,62,25,.4); border-right: 1px solid rgba(70,62,25,.25); }
@@ -366,6 +403,7 @@ h1 em {
 .field dt { margin-bottom: 9px; color: #667a73; font-size: 11px; font-weight: 700; letter-spacing: .03em; }
 .field dd { margin: 0; font-size: clamp(16px, 1.5vw, 21px); line-height: 1.55; }
 .read-time { margin: 0; padding: 13px 30px; color: #71827c; text-align: right; font-size: 11px; }
+.emv-result-card .result-band { background: #1e315f; }
 
 .empty-result {
   min-height: 220px;
@@ -411,6 +449,9 @@ footer {
   .primary-button { width: 100%; }
   .text-button { align-self: flex-start; }
   .setup-hint { flex-direction: column; }
+  .safety-hint { flex-direction: column; }
+  .mode-switch { grid-template-columns: 1fr; }
+  .mode-switch button + button { border-left: 0; border-top: 1px solid var(--ink); }
   .reader-visual { padding: 46px 20px; min-height: 520px; }
   .device { width: 90%; height: 225px; margin-top: 50px; }
   .id-card { height: 150px; }

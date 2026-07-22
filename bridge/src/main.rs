@@ -26,6 +26,17 @@ const DEFAULT_PORT: u16 = 38_500;
 const THAI_ID_AID: &[u8] = &[
     0x00, 0xa4, 0x04, 0x00, 0x08, 0xa0, 0x00, 0x00, 0x00, 0x54, 0x48, 0x00, 0x01,
 ];
+const EMV_PSE: &[u8] = b"1PAY.SYS.DDF01";
+const KNOWN_EMV_AIDS: &[&[u8]] = &[
+    &[0xA0, 0x00, 0x00, 0x00, 0x03, 0x10, 0x10],       // Visa
+    &[0xA0, 0x00, 0x00, 0x00, 0x03, 0x20, 0x10],       // Visa Electron
+    &[0xA0, 0x00, 0x00, 0x00, 0x03, 0x20, 0x20],       // V PAY
+    &[0xA0, 0x00, 0x00, 0x00, 0x04, 0x10, 0x10],       // Mastercard
+    &[0xA0, 0x00, 0x00, 0x00, 0x04, 0x30, 0x60],       // Maestro
+    &[0xA0, 0x00, 0x00, 0x00, 0x65, 0x10, 0x10],       // JCB
+    &[0xA0, 0x00, 0x00, 0x00, 0x25, 0x01],             // American Express
+    &[0xA0, 0x00, 0x00, 0x03, 0x33, 0x01, 0x01, 0x01], // UnionPay
+];
 
 const CARD_COMMANDS: [(&str, ReadCommand); 9] = [
     ("citizenId", ReadCommand::new(0x00, 0x04, 0x0d)),
@@ -127,6 +138,18 @@ struct CardData {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EmvCardData {
+    application: String,
+    network: String,
+    aid: String,
+    cardholder_name: String,
+    masked_pan: String,
+    expiry_date: String,
+    read_at: String,
+}
+
+#[derive(Serialize)]
 struct ErrorResponse {
     error: String,
 }
@@ -160,6 +183,7 @@ async fn main() {
         .route("/health", get(status_handler))
         .route("/status", get(status_handler))
         .route("/read", post(read_handler))
+        .route("/read-emv", post(read_emv_handler))
         .with_state(state)
         .layer(cors_layer());
 
@@ -273,6 +297,40 @@ async fn read_handler(State(state): State<AppState>) -> Response {
     }
 }
 
+async fn read_emv_handler(State(state): State<AppState>) -> Response {
+    match task::spawn_blocking(move || {
+        let _guard = state
+            .pcsc_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        read_emv_card()
+    })
+    .await
+    {
+        Ok(Ok(card)) => no_store(Json(card)).into_response(),
+        Ok(Err(error)) => {
+            eprintln!("EMV read failed: {error}");
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                no_store(Json(ErrorResponse {
+                    error: friendly_emv_error(&error),
+                })),
+            )
+                .into_response()
+        }
+        Err(error) => {
+            eprintln!("EMV read task failed: {error}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                no_store(Json(ErrorResponse {
+                    error: "Payment-card reader service failed".to_owned(),
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
 fn no_store<T>(body: T) -> ([(axum::http::HeaderName, HeaderValue); 1], T) {
     (
         [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -317,7 +375,7 @@ fn reader_status() -> ReaderStatus {
     };
 
     let card_present = context
-        .connect(reader.as_c_str(), ShareMode::Shared, Protocols::T0)
+        .connect(reader.as_c_str(), ShareMode::Shared, Protocols::ANY)
         .is_ok();
 
     ReaderStatus {
@@ -431,6 +489,356 @@ fn read_thai_id_card_once() -> Result<CardData, BridgeError> {
     };
 
     Ok(card_data)
+}
+
+fn connect_emv_card(context: &Context) -> Result<pcsc::Card, BridgeError> {
+    let readers = context
+        .list_readers_owned()
+        .map_err(|error| BridgeError::new(format!("Unable to list readers: {error}")))?;
+    if readers.is_empty() {
+        return Err(BridgeError::new("No smart-card reader found"));
+    }
+
+    let mut connection_error = None;
+    for reader in &readers {
+        match context.connect(reader.as_c_str(), ShareMode::Exclusive, Protocols::ANY) {
+            Ok(card) => return Ok(card),
+            Err(pcsc::Error::NoSmartcard) => {}
+            Err(error) => connection_error = Some(error),
+        }
+    }
+
+    Err(match connection_error {
+        Some(error) => BridgeError::pcsc("Unable to connect to payment card", error),
+        None => BridgeError::new("No card found in the reader"),
+    })
+}
+
+fn read_emv_card() -> Result<EmvCardData, BridgeError> {
+    let context = Context::establish(Scope::User)
+        .map_err(|error| BridgeError::new(format!("PC/SC unavailable: {error}")))?;
+    let card = connect_emv_card(&context)?;
+
+    let (aid, mut select_data) = select_emv_application(&card)?;
+    let application = find_tag(&select_data, &[0x50])
+        .or_else(|| find_tag(&select_data, &[0x9f, 0x12]))
+        .map(decode_emv_text)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| network_from_aid(&aid).to_owned());
+    let network = network_from_aid(&aid).to_owned();
+    let pdol = find_tag(&select_data, &[0x9f, 0x38])
+        .map(build_zero_dol)
+        .transpose()?
+        .unwrap_or_default();
+    select_data.fill(0);
+
+    let afl = get_processing_options(&card, &pdol)?;
+    let mut cardholder_name = String::new();
+    let mut masked_pan = String::new();
+    let mut expiry_date = String::new();
+
+    for chunk in afl.chunks_exact(4).take(8) {
+        let sfi = chunk[0] >> 3;
+        if !(1..=30).contains(&sfi) || chunk[1] == 0 || chunk[2] < chunk[1] {
+            continue;
+        }
+        for record_number in chunk[1]..=chunk[2].min(chunk[1].saturating_add(15)) {
+            let mut response = transmit_emv(
+                &card,
+                &[0x00, 0xb2, record_number, (sfi << 3) | 0x04, 0x00],
+                "Read EMV application record",
+            )?;
+            let (payload, sw1, sw2) = response_parts(&response, "Read EMV application record")?;
+            if sw1 == 0x90 && sw2 == 0x00 {
+                if cardholder_name.is_empty() {
+                    cardholder_name = find_tag(payload, &[0x5f, 0x20])
+                        .map(decode_emv_text)
+                        .unwrap_or_default();
+                }
+                if masked_pan.is_empty() {
+                    masked_pan = find_tag(payload, &[0x5a])
+                        .map(mask_bcd_pan)
+                        .unwrap_or_default();
+                }
+                if expiry_date.is_empty() {
+                    expiry_date = find_tag(payload, &[0x5f, 0x24])
+                        .map(format_emv_expiry)
+                        .unwrap_or_default();
+                }
+            }
+            // READ RECORD responses may contain sensitive EMV tags. Nothing raw is
+            // logged or serialized, and the buffer is overwritten after extracting
+            // only the explicitly allowed display fields above.
+            response.fill(0);
+        }
+    }
+
+    Ok(EmvCardData {
+        application,
+        network,
+        aid: hex_compact(&aid),
+        cardholder_name,
+        masked_pan,
+        expiry_date,
+        read_at: Utc::now().to_rfc3339(),
+    })
+}
+
+fn select_emv_application(card: &pcsc::Card) -> Result<(Vec<u8>, Vec<u8>), BridgeError> {
+    let mut discovered = Vec::new();
+    if let Ok(mut pse_data) = select_by_name(card, EMV_PSE, "Select EMV payment directory") {
+        if let Some(sfi) = find_tag(&pse_data, &[0x88])
+            .and_then(|value| value.first())
+            .copied()
+        {
+            for record in 1..=16 {
+                let mut response = transmit_emv(
+                    card,
+                    &[0x00, 0xb2, record, (sfi << 3) | 0x04, 0x00],
+                    "Read EMV directory",
+                )?;
+                let (payload, sw1, sw2) = response_parts(&response, "Read EMV directory")?;
+                if sw1 == 0x6a && sw2 == 0x83 {
+                    response.fill(0);
+                    break;
+                }
+                if sw1 == 0x90 && sw2 == 0x00 {
+                    collect_tags(payload, &[0x4f], &mut discovered);
+                }
+                response.fill(0);
+            }
+        }
+        pse_data.fill(0);
+    }
+
+    for aid in discovered
+        .iter()
+        .map(Vec::as_slice)
+        .chain(KNOWN_EMV_AIDS.iter().copied())
+    {
+        if let Ok(data) = select_by_name(card, aid, "Select EMV application") {
+            return Ok((aid.to_vec(), data));
+        }
+    }
+    Err(BridgeError::new(
+        "No supported EMV payment application was found on the card",
+    ))
+}
+
+fn select_by_name(card: &pcsc::Card, name: &[u8], label: &str) -> Result<Vec<u8>, BridgeError> {
+    if name.len() > u8::MAX as usize {
+        return Err(BridgeError::new(format!(
+            "{label}: application name is too long"
+        )));
+    }
+    let mut command = vec![0x00, 0xa4, 0x04, 0x00, name.len() as u8];
+    command.extend_from_slice(name);
+    command.push(0x00);
+    let response = transmit_emv(card, &command, label)?;
+    assert_success(&response, label)
+}
+
+fn get_processing_options(card: &pcsc::Card, pdol: &[u8]) -> Result<Vec<u8>, BridgeError> {
+    if pdol.len() > 252 {
+        return Err(BridgeError::new("EMV PDOL is too large"));
+    }
+    let mut command = vec![
+        0x80,
+        0xa8,
+        0x00,
+        0x00,
+        (pdol.len() + 2) as u8,
+        0x83,
+        pdol.len() as u8,
+    ];
+    command.extend_from_slice(pdol);
+    command.push(0x00);
+    let mut response = transmit_emv(card, &command, "Get EMV processing options")?;
+    let payload = assert_success(&response, "Get EMV processing options")?;
+    let afl = if payload.first() == Some(&0x80) {
+        let length = payload.get(1).copied().unwrap_or(0) as usize;
+        payload.get(4..2 + length).unwrap_or_default().to_vec()
+    } else {
+        find_tag(&payload, &[0x94]).unwrap_or_default().to_vec()
+    };
+    response.fill(0);
+    if afl.is_empty() {
+        Err(BridgeError::new(
+            "The EMV card did not provide an application file locator",
+        ))
+    } else {
+        Ok(afl)
+    }
+}
+
+fn transmit_emv(card: &pcsc::Card, command: &[u8], label: &str) -> Result<Vec<u8>, BridgeError> {
+    let mut response = transmit(card, command, label)?;
+    let (_, sw1, sw2) = response_parts(&response, label)?;
+    if sw1 == 0x6c && !command.is_empty() {
+        let mut retry = command.to_vec();
+        if let Some(last) = retry.last_mut() {
+            *last = sw2;
+        }
+        response.fill(0);
+        return transmit(card, &retry, label);
+    }
+    if sw1 == 0x61 {
+        response.fill(0);
+        return transmit(card, &[0x00, 0xc0, 0x00, 0x00, sw2], label);
+    }
+    Ok(response)
+}
+
+fn build_zero_dol(dol: &[u8]) -> Result<Vec<u8>, BridgeError> {
+    let mut output = Vec::new();
+    let mut index = 0;
+    while index < dol.len() {
+        index += emv_tag_length(&dol[index..])?;
+        let length = *dol
+            .get(index)
+            .ok_or_else(|| BridgeError::new("Invalid EMV data-object list"))?
+            as usize;
+        index += 1;
+        if output.len() + length > 252 {
+            return Err(BridgeError::new("EMV data-object list is too large"));
+        }
+        output.resize(output.len() + length, 0);
+    }
+    Ok(output)
+}
+
+fn find_tag<'a>(data: &'a [u8], wanted: &[u8]) -> Option<&'a [u8]> {
+    let mut found = None;
+    walk_tlvs(data, 0, &mut |tag, value| {
+        if found.is_none() && tag == wanted {
+            found = Some(value);
+        }
+    });
+    found
+}
+
+fn collect_tags(data: &[u8], wanted: &[u8], output: &mut Vec<Vec<u8>>) {
+    walk_tlvs(data, 0, &mut |tag, value| {
+        if tag == wanted && !output.iter().any(|existing| existing == value) {
+            output.push(value.to_vec());
+        }
+    });
+}
+
+fn walk_tlvs<'a>(mut data: &'a [u8], depth: u8, visitor: &mut impl FnMut(&'a [u8], &'a [u8])) {
+    if depth > 8 {
+        return;
+    }
+    while !data.is_empty() {
+        let Ok(tag_length) = emv_tag_length(data) else {
+            return;
+        };
+        let Some((&first_length, after_tag)) =
+            data.get(tag_length..).and_then(|tail| tail.split_first())
+        else {
+            return;
+        };
+        let (value_length, length_bytes) = if first_length & 0x80 == 0 {
+            (first_length as usize, 1)
+        } else {
+            let count = (first_length & 0x7f) as usize;
+            if count == 0 || count > 2 || after_tag.len() < count {
+                return;
+            }
+            let length = after_tag[..count]
+                .iter()
+                .fold(0usize, |value, byte| (value << 8) | *byte as usize);
+            (length, 1 + count)
+        };
+        let value_start = tag_length + length_bytes;
+        let Some(value_end) = value_start.checked_add(value_length) else {
+            return;
+        };
+        let Some(value) = data.get(value_start..value_end) else {
+            return;
+        };
+        let tag = &data[..tag_length];
+        visitor(tag, value);
+        if tag[0] & 0x20 != 0 {
+            walk_tlvs(value, depth + 1, visitor);
+        }
+        data = &data[value_end..];
+    }
+}
+
+fn emv_tag_length(data: &[u8]) -> Result<usize, BridgeError> {
+    let first = *data
+        .first()
+        .ok_or_else(|| BridgeError::new("Invalid EMV tag"))?;
+    if first & 0x1f != 0x1f {
+        return Ok(1);
+    }
+    for (offset, byte) in data.iter().enumerate().skip(1).take(3) {
+        if byte & 0x80 == 0 {
+            return Ok(offset + 1);
+        }
+    }
+    Err(BridgeError::new("Invalid EMV tag"))
+}
+
+fn decode_emv_text(value: &[u8]) -> String {
+    value
+        .iter()
+        .filter(|byte| **byte >= 0x20 && **byte <= 0x7e)
+        .map(|byte| char::from(*byte))
+        .collect::<String>()
+        .trim()
+        .replace('/', " ")
+}
+
+fn mask_bcd_pan(value: &[u8]) -> String {
+    let digits: String = value
+        .iter()
+        .flat_map(|byte| [byte >> 4, byte & 0x0f])
+        .take_while(|digit| *digit <= 9)
+        .map(|digit| char::from(b'0' + digit))
+        .collect();
+    let last_four = digits
+        .get(digits.len().saturating_sub(4)..)
+        .unwrap_or_default();
+    if last_four.len() == 4 {
+        format!("•••• •••• •••• {last_four}")
+    } else {
+        String::new()
+    }
+}
+
+fn format_emv_expiry(value: &[u8]) -> String {
+    if value.len() < 2 {
+        return String::new();
+    }
+    let year = format!("{:02X}", value[0]);
+    let month = format!("{:02X}", value[1]);
+    if year.len() == 2 && month.len() == 2 {
+        format!("{month}/20{year}")
+    } else {
+        String::new()
+    }
+}
+
+fn network_from_aid(aid: &[u8]) -> &'static str {
+    if aid.starts_with(&[0xa0, 0x00, 0x00, 0x00, 0x03]) {
+        "Visa"
+    } else if aid.starts_with(&[0xa0, 0x00, 0x00, 0x00, 0x04]) {
+        "Mastercard"
+    } else if aid.starts_with(&[0xa0, 0x00, 0x00, 0x00, 0x65]) {
+        "JCB"
+    } else if aid.starts_with(&[0xa0, 0x00, 0x00, 0x00, 0x25]) {
+        "American Express"
+    } else if aid.starts_with(&[0xa0, 0x00, 0x00, 0x03, 0x33]) {
+        "UnionPay"
+    } else {
+        "EMV"
+    }
+}
+
+fn hex_compact(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02X}")).collect()
 }
 
 fn select_thai_id(card: &pcsc::Card, response_p2: u8) -> Result<(), BridgeError> {
@@ -622,6 +1030,21 @@ fn friendly_error(error: &BridgeError) -> String {
     }
 }
 
+fn friendly_emv_error(error: &BridgeError) -> String {
+    let message = error.to_string();
+    if message.contains("No smart-card reader") {
+        "ไม่พบเครื่องอ่านบัตร / Smart-card reader not found".to_owned()
+    } else if message.contains("No card found") {
+        "ไม่พบบัตรในเครื่องอ่าน / No card found in the reader".to_owned()
+    } else if message.contains("No supported EMV") {
+        "ไม่พบแอปพลิเคชัน EMV ที่รองรับบนบัตรนี้ / No supported EMV application found".to_owned()
+    } else if message.contains("PC/SC unavailable") {
+        "ไม่สามารถเชื่อมต่อบริการ Smart Card ของระบบได้".to_owned()
+    } else {
+        format!("ไม่สามารถอ่านบัตร EMV ได้: {message}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,5 +1085,41 @@ mod tests {
     fn chooses_get_response_variant_from_atr() {
         assert_eq!(response_p2_from_atr(&[0x3b, 0x67, 0x00]), 0x01);
         assert_eq!(response_p2_from_atr(&[0x3b, 0x68, 0x00]), 0x00);
+    }
+
+    #[test]
+    fn parses_nested_emv_tlv() {
+        let data = [
+            0x70, 0x0a, 0x5a, 0x08, 0x41, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1f,
+        ];
+        assert_eq!(find_tag(&data, &[0x5a]), Some(&data[4..12]));
+    }
+
+    #[test]
+    fn masks_pan_without_returning_full_number() {
+        assert_eq!(
+            mask_bcd_pan(&[0x41, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1f]),
+            "•••• •••• •••• 1111"
+        );
+    }
+
+    #[test]
+    fn formats_emv_expiry_with_leading_zero_month() {
+        assert_eq!(format_emv_expiry(&[0x29, 0x01, 0x31]), "01/2029");
+    }
+
+    #[test]
+    fn builds_zero_filled_pdol() {
+        let pdol = [0x9f, 0x66, 0x04, 0x9f, 0x02, 0x06, 0x9a, 0x03];
+        assert_eq!(build_zero_dol(&pdol).unwrap(), vec![0; 13]);
+    }
+
+    #[test]
+    fn recognizes_payment_network() {
+        assert_eq!(
+            network_from_aid(&[0xa0, 0x00, 0x00, 0x00, 0x03, 0x10, 0x10]),
+            "Visa"
+        );
+        assert_eq!(network_from_aid(&[0xa0, 0x00, 0x03]), "EMV");
     }
 }

@@ -26,7 +26,18 @@ type CardData = {
   readAt: string;
 };
 
+type EmvCardData = {
+  application: string;
+  network: string;
+  aid: string;
+  cardholderName: string;
+  maskedPan: string;
+  expiryDate: string;
+  readAt: string;
+};
+
 type ViewState = "checking" | "offline" | "reader-missing" | "waiting" | "reading" | "ready" | "error";
+type CardMode = "thai-id" | "emv";
 
 const BRIDGE_URL = "http://127.0.0.1:38500";
 
@@ -73,6 +84,8 @@ export default function Home() {
   const [view, setView] = useState<ViewState>("checking");
   const [status, setStatus] = useState<ReaderStatus | null>(null);
   const [card, setCard] = useState<CardData | null>(null);
+  const [emvCard, setEmvCard] = useState<EmvCardData | null>(null);
+  const [mode, setMode] = useState<CardMode>("thai-id");
   const [message, setMessage] = useState("กำลังตรวจสอบบริการอ่านบัตร…");
   const readingRef = useRef(false);
 
@@ -87,11 +100,11 @@ export default function Home() {
         setView("reader-missing");
         setMessage("เสียบเครื่องอ่านบัตรเข้ากับคอมพิวเตอร์");
       } else if (!next.cardPresent) {
-        setView(card ? "ready" : "waiting");
-        setMessage("เชื่อมต่อเครื่องอ่านแล้ว — กรุณาเสียบบัตรประชาชน");
-      } else if (!card && view !== "reading" && view !== "error") {
+        setView(card || emvCard ? "ready" : "waiting");
+        setMessage(mode === "thai-id" ? "เชื่อมต่อเครื่องอ่านแล้ว — กรุณาเสียบบัตรประชาชน" : "เชื่อมต่อเครื่องอ่านแล้ว — กรุณาเสียบบัตรเครดิตหรือเดบิตแบบชิป");
+      } else if (!(mode === "thai-id" ? card : emvCard) && view !== "reading" && view !== "error") {
         setView("waiting");
-        setMessage("พบบัตรแล้ว กด “อ่านข้อมูลบัตร”");
+        setMessage(mode === "thai-id" ? "พบบัตรแล้ว กด “อ่านข้อมูลบัตรประชาชน”" : "พบบัตรแล้ว กด “อ่านข้อมูล EMV แบบปลอดภัย”");
       }
     } catch {
       setStatus(null);
@@ -108,19 +121,25 @@ export default function Home() {
     return () => window.clearInterval(timer);
     // The interval deliberately observes current state through each render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [card, view]);
+  }, [card, emvCard, mode, view]);
 
   async function readCard() {
     readingRef.current = true;
     setView("reading");
     setMessage("กำลังอ่านข้อมูล กรุณาอย่าดึงบัตรออก…");
     try {
-      const response = await fetch(`${BRIDGE_URL}/read`, { method: "POST" });
+      const response = await fetch(`${BRIDGE_URL}${mode === "thai-id" ? "/read" : "/read-emv"}`, { method: "POST" });
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error || "ไม่สามารถอ่านบัตรได้");
-      setCard(payload as CardData);
+      if (mode === "thai-id") {
+        setCard(payload as CardData);
+        setEmvCard(null);
+      } else {
+        setEmvCard(payload as EmvCardData);
+        setCard(null);
+      }
       setView("ready");
-      setMessage("อ่านข้อมูลสำเร็จ — ข้อมูลอยู่ในเบราว์เซอร์นี้เท่านั้น");
+      setMessage(mode === "thai-id" ? "อ่านข้อมูลสำเร็จ — ข้อมูลอยู่ในเบราว์เซอร์นี้เท่านั้น" : "อ่านข้อมูล EMV สำเร็จ — แสดงเฉพาะข้อมูลที่ปกปิดแล้ว");
     } catch (error) {
       setView("error");
       setMessage(error instanceof Error ? error.message : "ไม่สามารถอ่านบัตรได้");
@@ -137,8 +156,18 @@ export default function Home() {
 
   function clearCard() {
     setCard(null);
+    setEmvCard(null);
     setView(status?.cardPresent ? "waiting" : status?.readerConnected ? "waiting" : "offline");
     setMessage("ล้างข้อมูลบนหน้าจอแล้ว");
+  }
+
+  function changeMode(nextMode: CardMode) {
+    if (readingRef.current) return;
+    setMode(nextMode);
+    setCard(null);
+    setEmvCard(null);
+    setView(status?.cardPresent ? "waiting" : status?.readerConnected ? "waiting" : "offline");
+    setMessage(nextMode === "thai-id" ? "โหมดบัตรประชาชนไทย" : "โหมดบัตรเครดิต/เดบิต EMV — แสดงเฉพาะข้อมูลที่ปกปิดแล้ว");
   }
 
   const stateLabel = useMemo(() => {
@@ -167,11 +196,17 @@ export default function Home() {
       <section className="hero" id="top">
         <div className="hero-copy">
           <p className="eyebrow">SMART CARD · PC/SC · ACR40U</p>
-          <h1>อ่านบัตรประชาชนไทย<br /><em>ง่าย และเป็นส่วนตัว</em></h1>
+          <h1>{mode === "thai-id" ? "อ่านบัตรประชาชนไทย" : "ตรวจสอบบัตร EMV"}<br /><em>ง่าย และเป็นส่วนตัว</em></h1>
           <p className="intro">
-            เสียบบัตร กดอ่าน และดูข้อมูลได้ทันทีบนหน้าจอ
-            ระบบทำงานผ่านบริการในเครื่องของคุณและไม่ส่งข้อมูลขึ้นเซิร์ฟเวอร์
+            {mode === "thai-id"
+              ? "เสียบบัตร กดอ่าน และดูข้อมูลได้ทันทีบนหน้าจอ ระบบทำงานผ่านบริการในเครื่องของคุณและไม่ส่งข้อมูลขึ้นเซิร์ฟเวอร์"
+              : "อ่านชื่อแอปพลิเคชัน AID วันหมดอายุ และเลขท้าย 4 หลัก โดยไม่ส่งคืน PIN, CVV, เลขบัตรเต็ม หรือข้อมูลดิบจากชิป"}
           </p>
+
+          <div className="mode-switch" aria-label="เลือกประเภทบัตร">
+            <button className={mode === "thai-id" ? "active" : ""} onClick={() => changeMode("thai-id")}>บัตรประชาชนไทย</button>
+            <button className={mode === "emv" ? "active" : ""} onClick={() => changeMode("emv")}>บัตรเครดิต/เดบิต EMV</button>
+          </div>
 
           <div className={`status-panel status-${view}`} aria-live="polite">
             <div className="status-icon" aria-hidden="true">
@@ -187,11 +222,18 @@ export default function Home() {
 
           <div className="actions">
             <button className="primary-button" onClick={readCard} disabled={!canRead}>
-              {view === "reading" ? "กำลังอ่าน…" : "อ่านข้อมูลบัตร"}
+              {view === "reading" ? "กำลังอ่าน…" : mode === "thai-id" ? "อ่านข้อมูลบัตรประชาชน" : "อ่านข้อมูล EMV แบบปลอดภัย"}
               <span aria-hidden="true">→</span>
             </button>
-            <button className="text-button" onClick={showDemo}>ดูข้อมูลตัวอย่าง</button>
+            {mode === "thai-id" && <button className="text-button" onClick={showDemo}>ดูข้อมูลตัวอย่าง</button>}
           </div>
+
+          {mode === "emv" && (
+            <div className="safety-hint">
+              <b>SAFE DISPLAY</b>
+              <span>ไม่อ่าน PIN หรือ CVV · ไม่ส่งเลขบัตรเต็ม · ไม่ใช่ระบบรับชำระเงิน</span>
+            </div>
+          )}
 
           {view === "offline" && (
             <div className="setup-hint">
@@ -208,28 +250,28 @@ export default function Home() {
               <span className="device-brand">ACR</span>
               <span className={`device-light ${status?.readerConnected ? "is-on" : ""}`} />
             </div>
-            <div className={`id-card ${status?.cardPresent ? "inserted" : ""}`}>
+              <div className={`id-card ${mode === "emv" ? "payment-card" : ""} ${status?.cardPresent ? "inserted" : ""}`}>
               <div className="fake-chip"><i /><i /><i /></div>
               <div className="fake-lines"><i /><i /><i /></div>
-              <span>บัตรประชาชน</span>
+              <span>{mode === "thai-id" ? "บัตรประชาชน" : "EMV PAYMENT CARD"}</span>
             </div>
             <div className="reader-slot" />
           </div>
           <ol className="steps">
             <li className={status?.readerConnected ? "done" : ""}><span>01</span>เสียบเครื่องอ่าน</li>
-            <li className={status?.cardPresent ? "done" : ""}><span>02</span>เสียบบัตรประชาชน</li>
+            <li className={status?.cardPresent ? "done" : ""}><span>02</span>{mode === "thai-id" ? "เสียบบัตรประชาชน" : "เสียบบัตรเครดิต/เดบิต"}</li>
             <li className={view === "ready" ? "done" : ""}><span>03</span>กดอ่านข้อมูล</li>
           </ol>
         </aside>
       </section>
 
-      <section className={`result-section ${card ? "has-data" : ""}`} aria-labelledby="result-title">
+      <section className={`result-section ${card || emvCard ? "has-data" : ""}`} aria-labelledby="result-title">
         <div className="section-heading">
           <div>
             <p className="eyebrow">RESULT · ผลการอ่านบัตร</p>
-            <h2 id="result-title">{card ? "ข้อมูลบนบัตร" : "รอข้อมูลจากบัตร"}</h2>
+            <h2 id="result-title">{card ? "ข้อมูลบนบัตร" : emvCard ? "ข้อมูล EMV ที่ปกปิดแล้ว" : "รอข้อมูลจากบัตร"}</h2>
           </div>
-          {card && <button className="clear-button" onClick={clearCard}>ล้างข้อมูล</button>}
+          {(card || emvCard) && <button className="clear-button" onClick={clearCard}>ล้างข้อมูล</button>}
         </div>
 
         {card ? (
@@ -249,6 +291,21 @@ export default function Home() {
               <Field label="ที่อยู่ / Address" value={card.address} wide />
             </dl>
             <p className="read-time">อ่านเมื่อ {new Date(card.readAt).toLocaleString("th-TH")}</p>
+          </div>
+        ) : emvCard ? (
+          <div className="result-card emv-result-card">
+            <div className="result-band">
+              <span>เลขบัตรที่ปกปิด / Masked PAN</span>
+              <strong>{emvCard.maskedPan || "ไม่เปิดเผยโดยบัตร"}</strong>
+            </div>
+            <dl className="fields">
+              <Field label="เครือข่าย / Network" value={emvCard.network} />
+              <Field label="แอปพลิเคชัน / Application" value={emvCard.application} />
+              <Field label="Application ID (AID)" value={emvCard.aid} wide />
+              <Field label="ชื่อผู้ถือบัตร / Cardholder name" value={emvCard.cardholderName || "ไม่เปิดเผยโดยบัตร"} />
+              <Field label="วันหมดอายุ / Expiry" value={emvCard.expiryDate || "ไม่เปิดเผยโดยบัตร"} />
+            </dl>
+            <p className="read-time">อ่านเมื่อ {new Date(emvCard.readAt).toLocaleString("th-TH")} · ไม่มีข้อมูลดิบถูกแสดงหรืออัปโหลด</p>
           </div>
         ) : (
           <div className="empty-result">
