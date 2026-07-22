@@ -501,7 +501,10 @@ fn connect_emv_card(context: &Context) -> Result<pcsc::Card, BridgeError> {
 
     let mut connection_error = None;
     for reader in &readers {
-        match context.connect(reader.as_c_str(), ShareMode::Exclusive, Protocols::ANY) {
+        // The ACR40U driver negotiates compatible T=0 payment cards as T=1 when
+        // Protocols::ANY is used, causing every APDU to fail with NotTransacted.
+        // Explicit T=0 matches the protocol advertised and accepted by the card.
+        match context.connect(reader.as_c_str(), ShareMode::Exclusive, Protocols::T0) {
             Ok(card) => return Ok(card),
             Err(pcsc::Error::NoSmartcard) => {}
             Err(error) => connection_error = Some(error),
@@ -509,7 +512,7 @@ fn connect_emv_card(context: &Context) -> Result<pcsc::Card, BridgeError> {
     }
 
     Err(match connection_error {
-        Some(error) => BridgeError::pcsc("Unable to connect to payment card", error),
+        Some(error) => BridgeError::pcsc("Unable to connect to payment card using T=0", error),
         None => BridgeError::new("No card found in the reader"),
     })
 }
