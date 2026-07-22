@@ -53,6 +53,11 @@ as a comma-separated `THAI_ID_ALLOWED_ORIGINS` environment variable.
   issue/expiry dates, and address.
 - Nothing is written to disk or sent to the hosted site.
 
+The `POST /read` response includes both normalized full names (`fullNameTh`,
+`fullNameEn`) and their parsed components (`titleTh`, `firstNameTh`,
+`lastNameTh`, `titleEn`, `firstNameEn`, `lastNameEn`). Thai ID `#` name
+delimiters are parsed before the normalized full-name values are produced.
+
 ## Troubleshooting
 
 - If the page says the local service is unavailable, start the bridge.

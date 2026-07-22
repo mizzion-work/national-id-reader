@@ -122,9 +122,11 @@ struct ReaderStatus {
 #[serde(rename_all = "camelCase")]
 struct CardData {
     citizen_id: String,
+    full_name_th: String,
     title_th: String,
     first_name_th: String,
     last_name_th: String,
+    full_name_en: String,
     title_en: String,
     first_name_en: String,
     last_name_en: String,
@@ -463,28 +465,35 @@ fn read_thai_id_card_once() -> Result<CardData, BridgeError> {
         }
     }
 
+    // Thai ID names use `#` as a component delimiter (often a doubled `##`
+    // between given name and surname). Parse those boundaries before producing
+    // the normalized full-name compatibility fields returned by the API.
     let (title_th, first_name_th, last_name_th) = split_name(&raw.full_name_th);
     let (title_en, first_name_en, last_name_en) = split_name(&raw.full_name_en);
-    let gender = match raw.gender.as_str() {
+    let full_name_th = normalize_card_text(&raw.full_name_th);
+    let full_name_en = normalize_card_text(&raw.full_name_en);
+    let gender = match normalize_card_text(&raw.gender).as_str() {
         "1" => "ชาย / Male".to_owned(),
         "2" => "หญิง / Female".to_owned(),
-        _ => raw.gender,
+        _ => normalize_card_text(&raw.gender),
     };
 
     let card_data = CardData {
-        citizen_id: raw.citizen_id,
+        citizen_id: normalize_card_text(&raw.citizen_id),
+        full_name_th,
         title_th,
         first_name_th,
         last_name_th,
+        full_name_en,
         title_en,
         first_name_en,
         last_name_en,
         birth_date: iso_card_date(&raw.birth_date),
         gender,
-        issuer: raw.issuer,
+        issuer: normalize_card_text(&raw.issuer),
         issue_date: iso_card_date(&raw.issue_date),
         expiry_date: iso_card_date(&raw.expiry_date),
-        address: raw.address,
+        address: normalize_card_text(&raw.address),
         read_at: Utc::now().to_rfc3339(),
     };
 
@@ -987,7 +996,7 @@ fn decode_tis620(bytes: &[u8]) -> String {
     let decoded: String = bytes
         .iter()
         .filter_map(|byte| match *byte {
-            0x00 => None,
+            0x00 | 0xff => None,
             0x01..=0x7f => Some(char::from(*byte)),
             0xa1..=0xda => char::from_u32(0x0e01 + u32::from(*byte - 0xa1)),
             0xdf..=0xfb => char::from_u32(0x0e3f + u32::from(*byte - 0xdf)),
@@ -995,7 +1004,11 @@ fn decode_tis620(bytes: &[u8]) -> String {
         })
         .collect();
 
-    decoded
+    decoded.trim().to_owned()
+}
+
+fn normalize_card_text(value: &str) -> String {
+    value
         .replace('#', " ")
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -1003,10 +1016,18 @@ fn decode_tis620(bytes: &[u8]) -> String {
 }
 
 fn split_name(value: &str) -> (String, String, String) {
-    let mut parts = value.split_whitespace();
-    let title = parts.next().unwrap_or_default().to_owned();
-    let first_name = parts.next().unwrap_or_default().to_owned();
-    let last_name = parts.collect::<Vec<_>>().join(" ");
+    let parts = if value.contains('#') {
+        value
+            .split('#')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+    } else {
+        value.split_whitespace().collect::<Vec<_>>()
+    };
+    let title = parts.first().copied().unwrap_or_default().to_owned();
+    let first_name = parts.get(1).copied().unwrap_or_default().to_owned();
+    let last_name = parts.get(2..).unwrap_or_default().join(" ");
     (title, first_name, last_name)
 }
 
@@ -1055,7 +1076,8 @@ mod tests {
     #[test]
     fn decodes_tis620_thai_text_and_separators() {
         let bytes = [0xb9, 0xd2, 0xc2, 0x23, 0xca, 0xc1, 0xaa, 0xd2, 0xc2];
-        assert_eq!(decode_tis620(&bytes), "นาย สมชาย");
+        assert_eq!(decode_tis620(&bytes), "นาย#สมชาย");
+        assert_eq!(normalize_card_text(&decode_tis620(&bytes)), "นาย สมชาย");
     }
 
     #[test]
@@ -1067,6 +1089,10 @@ mod tests {
                 "SOMCHAI".to_owned(),
                 "TEST FAMILY".to_owned()
             )
+        );
+        assert_eq!(
+            split_name("นาย#สมชาย##ทดสอบ ใจดี"),
+            ("นาย".to_owned(), "สมชาย".to_owned(), "ทดสอบ ใจดี".to_owned())
         );
     }
 

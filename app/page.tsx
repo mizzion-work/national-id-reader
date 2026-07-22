@@ -11,9 +11,11 @@ type ReaderStatus = {
 
 type CardData = {
   citizenId: string;
+  fullNameTh: string;
   titleTh: string;
   firstNameTh: string;
   lastNameTh: string;
+  fullNameEn: string;
   titleEn: string;
   firstNameEn: string;
   lastNameEn: string;
@@ -43,9 +45,11 @@ const BRIDGE_URL = "http://127.0.0.1:38500";
 
 const demoData: CardData = {
   citizenId: "1-2345-67890-12-3",
+  fullNameTh: "นางสาว ตัวอย่าง ทดสอบ",
   titleTh: "นางสาว",
   firstNameTh: "ตัวอย่าง",
   lastNameTh: "ทดสอบ",
+  fullNameEn: "MISS SAMPLE PERSON",
   titleEn: "MISS",
   firstNameEn: "SAMPLE",
   lastNameEn: "PERSON",
@@ -281,8 +285,8 @@ export default function Home() {
               <strong>{formatCitizenId(card.citizenId)}</strong>
             </div>
             <dl className="fields">
-              <Field label="ชื่อ–นามสกุล (ไทย)" value={`${card.titleTh}${card.firstNameTh} ${card.lastNameTh}`} wide />
-              <Field label="Name (English)" value={`${card.titleEn} ${card.firstNameEn} ${card.lastNameEn}`} wide />
+              <Field label="ชื่อ–นามสกุล (ไทย)" value={card.fullNameTh || `${card.titleTh}${card.firstNameTh} ${card.lastNameTh}`} wide />
+              <Field label="Name (English)" value={card.fullNameEn || `${card.titleEn} ${card.firstNameEn} ${card.lastNameEn}`} wide />
               <Field label="วันเกิด / Date of birth" value={formatDate(card.birthDate)} />
               <Field label="เพศ / Gender" value={card.gender} />
               <Field label="วันออกบัตร / Issue date" value={formatDate(card.issueDate)} />
