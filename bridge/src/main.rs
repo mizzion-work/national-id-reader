@@ -1,7 +1,14 @@
+mod activity;
+mod tui;
+
 use std::{
     env,
+    io::IsTerminal,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -19,8 +26,10 @@ use axum::{
 use chrono::Utc;
 use pcsc::{Context, Protocols, Scope, ShareMode};
 use serde::Serialize;
-use tokio::task;
+use tokio::{sync::Notify, task};
 use tower_http::cors::{AllowOrigin, CorsLayer};
+
+use activity::{log_error, log_info, log_success, log_warn};
 
 const DEFAULT_PORT: u16 = 38_500;
 const THAI_ID_AID: &[u8] = &[
@@ -177,8 +186,17 @@ async fn main() {
         .unwrap_or(DEFAULT_PORT);
     let address = SocketAddr::from(([127, 0, 0, 1], port));
 
+    // Only drive the ratatui dashboard when attached to a real terminal;
+    // otherwise (piped output, service manager, web session) run headless and
+    // echo the activity log to stdout.
+    let use_dashboard = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
+    if !use_dashboard {
+        activity::global().set_echo(true);
+    }
+
+    let pcsc_lock = Arc::new(Mutex::new(()));
     let state = AppState {
-        pcsc_lock: Arc::new(Mutex::new(())),
+        pcsc_lock: pcsc_lock.clone(),
     };
 
     let app = Router::new()
@@ -197,14 +215,85 @@ async fn main() {
         }
     };
 
-    println!("Thai ID Rust Bridge running at http://{address}");
-    println!("Keep this window open while using the webpage.");
+    log_info!("Thai ID bridge listening on http://{address}");
+    log_info!("Keep this window open while using the webpage.");
 
-    if let Err(error) = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-    {
-        eprintln!("Server error: {error}");
+    let shutdown = Arc::new(Notify::new());
+    let alive = Arc::new(AtomicBool::new(true));
+
+    let server_shutdown = shutdown.clone();
+    let server_alive = alive.clone();
+    let server = tokio::spawn(async move {
+        let result = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                server_shutdown.notified().await;
+            })
+            .await;
+        if let Err(error) = result {
+            log_error!("Server error: {error}");
+        }
+        // If the server ever stops on its own, release the dashboard too.
+        server_alive.store(false, Ordering::SeqCst);
+    });
+
+    if use_dashboard {
+        run_dashboard(address, pcsc_lock, alive.clone(), &shutdown).await;
+    } else if tokio::signal::ctrl_c().await.is_ok() {
+        shutdown.notify_one();
+    }
+
+    let _ = server.await;
+}
+
+/// Launch the reader-status poller and the ratatui dashboard, returning once the
+/// user quits (or the server stops). Signals the server to shut down on exit.
+async fn run_dashboard(
+    address: SocketAddr,
+    pcsc_lock: Arc<Mutex<()>>,
+    alive: Arc<AtomicBool>,
+    shutdown: &Notify,
+) {
+    let reader = Arc::new(Mutex::new(tui::ReaderSnapshot::default()));
+
+    // Poll the reader roughly once a second on a background thread so the UI
+    // stays responsive. Skip the poll while a read holds the PC/SC lock.
+    let poll_reader = reader.clone();
+    let poll_lock = pcsc_lock.clone();
+    let poll_alive = alive.clone();
+    thread::spawn(move || {
+        while poll_alive.load(Ordering::SeqCst) {
+            if let Ok(_guard) = poll_lock.try_lock() {
+                let status = reader_status();
+                let snapshot = tui::ReaderSnapshot {
+                    initialized: true,
+                    reader_connected: status.reader_connected,
+                    card_present: status.card_present,
+                    reader_name: status.reader_name,
+                };
+                drop(_guard);
+                *poll_reader
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+            }
+            thread::sleep(Duration::from_millis(1000));
+        }
+    });
+
+    let shared = tui::Shared {
+        addr: address,
+        reader,
+        alive: alive.clone(),
+    };
+
+    let result = task::spawn_blocking(move || tui::run(shared)).await;
+
+    alive.store(false, Ordering::SeqCst);
+    shutdown.notify_one();
+
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => eprintln!("Dashboard error: {error}"),
+        Err(error) => eprintln!("Dashboard task failed: {error}"),
     }
 }
 
@@ -250,10 +339,6 @@ fn is_mizzion_origin(origin: &str) -> bool {
     host == "mizzion.work" || host.ends_with(".mizzion.work")
 }
 
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
-}
-
 async fn status_handler(State(state): State<AppState>) -> Response {
     let result = task::spawn_blocking(move || {
         let _guard = state
@@ -266,7 +351,7 @@ async fn status_handler(State(state): State<AppState>) -> Response {
     let status = match result {
         Ok(status) => status,
         Err(error) => {
-            eprintln!("Status task failed: {error}");
+            log_error!("Status task failed: {error}");
             ReaderStatus {
                 service: "online",
                 reader_connected: false,
@@ -289,9 +374,14 @@ async fn read_handler(State(state): State<AppState>) -> Response {
     })
     .await
     {
-        Ok(Ok(card)) => no_store(Json(card)).into_response(),
+        Ok(Ok(card)) => {
+            activity::global().record_read(true);
+            log_success!("Read Thai ID card for {}", card.citizen_id);
+            no_store(Json(card)).into_response()
+        }
         Ok(Err(error)) => {
-            eprintln!("Read failed: {error}");
+            activity::global().record_read(false);
+            log_error!("Read failed: {error}");
             (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 no_store(Json(ErrorResponse {
@@ -301,7 +391,8 @@ async fn read_handler(State(state): State<AppState>) -> Response {
                 .into_response()
         }
         Err(error) => {
-            eprintln!("Read task failed: {error}");
+            activity::global().record_read(false);
+            log_error!("Read task failed: {error}");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 no_store(Json(ErrorResponse {
@@ -323,9 +414,14 @@ async fn read_emv_handler(State(state): State<AppState>) -> Response {
     })
     .await
     {
-        Ok(Ok(card)) => no_store(Json(card)).into_response(),
+        Ok(Ok(card)) => {
+            activity::global().record_emv(true);
+            log_success!("Read {} payment card", card.network);
+            no_store(Json(card)).into_response()
+        }
         Ok(Err(error)) => {
-            eprintln!("EMV read failed: {error}");
+            activity::global().record_emv(false);
+            log_error!("EMV read failed: {error}");
             (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 no_store(Json(ErrorResponse {
@@ -335,7 +431,8 @@ async fn read_emv_handler(State(state): State<AppState>) -> Response {
                 .into_response()
         }
         Err(error) => {
-            eprintln!("EMV read task failed: {error}");
+            activity::global().record_emv(false);
+            log_error!("EMV read task failed: {error}");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 no_store(Json(ErrorResponse {
@@ -358,7 +455,7 @@ fn reader_status() -> ReaderStatus {
     let context = match Context::establish(Scope::User) {
         Ok(context) => context,
         Err(error) => {
-            eprintln!("PC/SC unavailable: {error}");
+            log_warn!("PC/SC unavailable: {error}");
             return ReaderStatus {
                 service: "online",
                 reader_connected: false,
@@ -371,7 +468,7 @@ fn reader_status() -> ReaderStatus {
     let readers = match context.list_readers_owned() {
         Ok(readers) => readers,
         Err(error) => {
-            eprintln!("Unable to list readers: {error}");
+            log_warn!("Unable to list readers: {error}");
             return ReaderStatus {
                 service: "online",
                 reader_connected: false,
@@ -405,7 +502,7 @@ fn reader_status() -> ReaderStatus {
 fn read_thai_id_card() -> Result<CardData, BridgeError> {
     match read_thai_id_card_once() {
         Err(error) if error.is_not_transacted() => {
-            eprintln!("{error}; reconnecting and retrying the complete card read once");
+            log_warn!("{error}; reconnecting and retrying the complete card read once");
             thread::sleep(Duration::from_millis(150));
             read_thai_id_card_once()
         }
@@ -452,7 +549,7 @@ fn read_thai_id_card_once() -> Result<CardData, BridgeError> {
     let atr = status.atr().to_vec();
     let response_p2 = response_p2_from_atr(&atr);
 
-    println!(
+    log_info!(
         "Reading card using ATR {} and GET RESPONSE P2={response_p2:02X}",
         hex_bytes(&atr)
     );
@@ -934,7 +1031,7 @@ fn get_response(
             Ok(payload) => Ok(payload),
             Err(primary_error) => {
                 let alternate = [0x00, 0xc0, 0x00, response_p2 ^ 0x01, expected];
-                eprintln!(
+                log_warn!(
                     "{primary_error}; retrying GET RESPONSE with P2={:02X}",
                     alternate[3]
                 );
@@ -945,7 +1042,7 @@ fn get_response(
         },
         Err(primary_error) if primary_error.is_not_transacted() => {
             let alternate = [0x00, 0xc0, 0x00, response_p2 ^ 0x01, expected];
-            eprintln!(
+            log_warn!(
                 "{primary_error}; retrying GET RESPONSE with P2={:02X}",
                 alternate[3]
             );
