@@ -31,6 +31,12 @@ cargo run --release
 Keep the bridge running, connect the reader, insert a Thai national ID card,
 then press **อ่านข้อมูลบัตร** on the webpage.
 
+When started in a terminal, the bridge shows a live dashboard (built with
+[ratatui](https://ratatui.rs)) with the server address, reader and card status,
+read counters, and a scrollable activity log. Press **q** to quit, **c** to
+clear the log, and **↑/↓** to scroll. When it runs without a terminal (piped
+output or a service manager) it falls back to plain line logging on stdout.
+
 The bridge is written in Rust and builds as a standalone executable:
 
 ```bash
